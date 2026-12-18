@@ -306,11 +306,33 @@ R.exports = {
 -------------------------------------------------------------------------------
 R.callbacks = {}
 R.commands = {}
+R.commandDefs = {}
 R.logs = {}
+
+--- Tape une commande comme en jeu : arguments bruts analysés selon les `params` déclarés, avec
+--- les règles d'ox_lib (imports/addCommand/server.lua, parseArguments) : un paramètre 'string'
+--- refuse une valeur numérique, 'number' exige un nombre ; une valeur refusée annule la commande
+--- (ox_lib écrit seulement une trace console). Renvoie false si la commande a été refusée.
+function R.typeCommand(name, src, ...)
+    local fn, def = assert(R.commands[name], 'commande inconnue : ' .. name), R.commandDefs[name] or {}
+    local raw = { ... }
+    local args = {}
+    for i, param in ipairs(def.params or {}) do
+        local arg, value = raw[i], nil
+        if param.type == 'number' then value = tonumber(arg)
+        elseif param.type == 'string' then value = not tonumber(arg) and arg
+        elseif param.type == 'playerId' then value = arg == 'me' and src or tonumber(arg)
+        else value = arg end
+        if not value and (not param.optional or arg) then return false end
+        args[param.name] = value
+    end
+    fn(src, args, table.concat(raw, ' '))
+    return true
+end
 lib = {
     addAce = function() end,
     logger = function(_, event, message) R.logs[#R.logs + 1] = event .. ' ' .. message end,
-    addCommand = function(name, _, fn) R.commands[name] = fn end,
+    addCommand = function(name, def, fn) R.commands[name], R.commandDefs[name] = fn, def end,
     callback = { register = function(name, fn) R.callbacks[name] = fn end },
 }
 

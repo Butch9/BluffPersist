@@ -109,6 +109,7 @@ local forbidden = {
     { 'TriggerLatentClientEvent%([^,]+,%s*%-1', 'diffusion à TOUS les clients' },
     { 'preferNew', 'option retirée (remplacement d\'un véhicule en jeu)' },
     { 'ExecuteCommand', 'commande console' },
+    { "type%s*=%s*'string'", 'paramètre ox_lib typé string : un nombre y est refusé en silence' },
 }
 for _, path in ipairs(list("find ./server ./client ./bridge ./shared ./config -name '*.lua' | sort")) do
     local src = stripComments(read(path))

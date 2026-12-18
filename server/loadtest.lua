@@ -79,7 +79,9 @@ end
 
 lib.addCommand(config.Commands.loadtest, {
     help = L('cmd_loadtest_help'),
-    params = { { name = 'arg', type = 'string', help = L('cmd_loadtest_arg') } },
+    -- Pas de `type` : ox_lib refuse un nombre (« 20 ») pour un paramètre 'string' et abandonne
+    -- la commande en silence (3.1.4). L'argument (nombre ou « clear ») est validé ci-dessous.
+    params = { { name = 'arg', help = L('cmd_loadtest_arg') } },
     restricted = config.Permissions.group,
 }, function(source, args)
     if not Store.ready then return notify(source, L('err_not_ready'), 'error') end

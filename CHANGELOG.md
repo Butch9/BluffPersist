@@ -15,6 +15,11 @@ Les versions suivent [SemVer](https://semver.org/lang/fr/) : majeure = changemen
     l'acquittement et le dégel, dans une file commune (un thread, une à la fois) ;
   - une application reçue avant que notre client se sache propriétaire de l'entité était abandonnée :
     le véhicule restait gelé jusqu'au renvoi serveur (6 s). Elle reste en file jusqu'à 5 s.
+- `/ploadtest 20` ne faisait rien : le paramètre était déclaré de type `string`, et ox_lib refuse
+  une valeur numérique pour ce type (commande abandonnée, simple trace console). Paramètre sans type,
+  validé par la commande (nombre de 1 à `LoadTest.max`, ou `clear`). Le simulateur analyse désormais
+  les arguments des commandes comme ox_lib (`R.typeCommand`), et le contrôle statique refuse un
+  paramètre `type = 'string'`.
 - Simulation (`cli_return60`) : gel le plus long 13,9 s → 0,8 s ; renvois serveur 31 → 0 ; véhicules
   supprimés 3 → 0.
 

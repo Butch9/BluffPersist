@@ -275,6 +275,43 @@ local cand = lastServerEvent('bluff-persist:server:candidate')
 check('auto-persistance : candidat envoyé', cand and cand.args[1] == ec.netId)
 
 -------------------------------------------------------------------------------
+-- 5 bis. Gel de spawn levé partout ; applications étalées (pic de resmon)
+-------------------------------------------------------------------------------
+do
+  -- Véhicule gelé chez un client qui n'en est pas le propriétaire (migration) : dégelé dès que
+  -- l'entité est prête, sauf gel voulu par le staff.
+  local vg, eg = newVehicle('GEL00001')
+  eg.clientOwner = 2; eg.frozen = true; eg.state['qbxp:ready'] = true
+  R.stateHandlers['qbxp:ready'](('entity:%d'):format(vg), 'qbxp:ready', true)
+  R.advance(200)
+  check('gel de spawn levé chez un client non propriétaire', eg.frozen == false)
+  local vf, ef = newVehicle('GEL00002')
+  ef.frozen = true; ef.state['qbxp:ready'] = true; ef.state['qbxp:frozen'] = true
+  R.stateHandlers['qbxp:ready'](('entity:%d'):format(vf), 'qbxp:ready', true)
+  R.advance(200)
+  check('gel du staff conservé', ef.frozen == true)
+  ef.state['qbxp:frozen'] = nil
+  R.stateHandlers['qbxp:frozen'](('entity:%d'):format(vf), 'qbxp:frozen', nil)
+  R.advance(200)
+  check('gel du staff levé : véhicule dégelé', ef.frozen == false)
+
+  -- Quatre véhicules qui apparaissent ensemble : props appliquées à au moins 16 ms d'écart.
+  local set, temps = lib.setVehicleProperties, {}
+  lib.setVehicleProperties = function(v, pr) temps[#temps + 1] = GetGameTimer(); return set(v, pr) end
+  local acks0 = countServerEvents('bluff-persist:server:applied')
+  for i = 1, 4 do
+    local vx, ex = newVehicle(('ETAL000%d'):format(i))
+    R.serverSends('bluff-persist:client:apply', ex.netId, 500 + i, stored, nil, 0)
+  end
+  R.advance(1000)
+  lib.setVehicleProperties = set
+  local ecartMin = math.huge
+  for i = 2, #temps do ecartMin = math.min(ecartMin, temps[i] - temps[i - 1]) end
+  check('applications étalées : 4 acquittées', countServerEvents('bluff-persist:server:applied') == acks0 + 4)
+  check('applications étalées : au moins 16 ms entre deux', #temps == 4 and ecartMin >= 16, ecartMin)
+end
+
+-------------------------------------------------------------------------------
 -- 5. Invincibilité (statebag)
 -------------------------------------------------------------------------------
 R.stateHandlers['qbxp:inv'](('entity:%d'):format(vs), 'qbxp:inv', true)

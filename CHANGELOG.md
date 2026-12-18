@@ -4,6 +4,18 @@ Format : une section par version (voir `version` dans `fxmanifest.lua`).
 Les versions suivent [SemVer](https://semver.org/lang/fr/) : majeure = changement incompatible
 (config, base, exports), mineure = fonctionnalité, correctif = bug.
 
+## 3.1.3 — 2026-12-18
+
+### Corrigé
+- Véhicules **restés gelés** (impossibles à pousser ou à déplacer) : le gel de spawn n'était levé que
+  chez le propriétaire réseau au moment de l'application. Chaque client lève maintenant le gel dès que
+  l'entité est prête (`qbxp:ready`) ou que le gel staff est retiré, y compris quand l'entité arrive
+  chez lui plus tard (migration de propriétaire). Le gel voulu par le staff est conservé.
+
+### Optimisé
+- Pic de resmon client à l'apparition d'un groupe de véhicules : les props sont appliquées à au moins
+  16 ms d'écart (une par image) au lieu de toutes dans la même image.
+
 ## 3.1.2 — 2026-12-03
 
 ### Corrigé

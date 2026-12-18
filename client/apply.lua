@@ -97,9 +97,20 @@ function Apply.validatePosition(vehicle)
     return nil
 end
 
+--- Étale le travail lourd (props) : au plus une application toutes les ESPACEMENT_MS, même si
+--- plusieurs véhicules apparaissent ensemble (sinon pic de resmon à l'apparition d'un groupe).
+local ESPACEMENT_MS <const> = 16
+local prochainTour = 0
+local function attendreTour()
+    while GetGameTimer() < prochainTour do Wait(0) end
+    prochainTour = GetGameTimer() + ESPACEMENT_MS
+end
+
 RegisterNetEvent('bluff-persist:client:apply', function(netId, token, propsJson, deform, flags)
     local vehicle = waitEntity(netId, 3000)
     if not vehicle or NetworkGetEntityOwner(vehicle) ~= cache.playerId then return end
+    attendreTour()
+    if not DoesEntityExist(vehicle) or NetworkGetEntityOwner(vehicle) ~= cache.playerId then return end
 
     local data
     if type(propsJson) == 'string' and propsJson ~= '' then
@@ -146,6 +157,32 @@ RegisterNetEvent('bluff-persist:client:apply', function(netId, token, propsJson,
     end
     U.debug('apply netId=%s ok', netId)
     TriggerServerEvent('bluff-persist:server:applied', netId, token, correction)
+end)
+
+-- Dégel sur CHAQUE client qui a l'entité, pas seulement le propriétaire au moment de l'application :
+-- le gel de spawn posé par le serveur pouvait rester chez un autre client, et le véhicule restait
+-- impossible à pousser ou à conduire après une migration de propriétaire. Les state bags sont
+-- rejouées à l'arrivée de l'entité chez un client : un véhicule qui entre dans sa zone est dégelé.
+local function degeler(bagName)
+    CreateThread(function()
+        local entity = GetEntityFromStateBagName(bagName)
+        local deadline = GetGameTimer() + 2000
+        while entity == 0 and GetGameTimer() < deadline do
+            Wait(100)
+            entity = GetEntityFromStateBagName(bagName)
+        end
+        if entity == 0 or not DoesEntityExist(entity) then return end
+        local state = Entity(entity).state
+        if state['qbxp:ready'] and not state['qbxp:frozen'] and IsEntityPositionFrozen(entity) then
+            FreezeEntityPosition(entity, false)
+        end
+    end)
+end
+AddStateBagChangeHandler('qbxp:ready', nil, function(bagName, _, value)
+    if value == true then degeler(bagName) end
+end)
+AddStateBagChangeHandler('qbxp:frozen', nil, function(bagName, _, value)
+    if not value then degeler(bagName) end -- gel staff levé
 end)
 
 -- Invincibilité : appliquée localement par chaque client qui a l'entité.

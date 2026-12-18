@@ -52,6 +52,29 @@ donnent les mêmes valeurs à quelques pourcents près (voir « Méthode »).
 - **Stress (64 conducteurs en permanence dans des zones denses) :** hors cible. Environ 60 % du coût vient des créations et suppressions d'entités (≈ 15 spawns/s × 80 µs, toutes étapes comprises) et 35 % du tick du streamer. Le serveur doit créer et supprimer des centaines d'entités par seconde ; 0,02 ms par image ne laisse que 1,2 ms de CPU par seconde. On ne peut pas descendre plus bas sans faire apparaître les véhicules en retard. Le réglage pour arbitrer est `Streaming.spawnBudget` (voir plus bas).
 - **Machine de test :** Xeon 2,1 GHz partagé. Un serveur ou un PC de jeu récent exécute le Lua environ deux fois plus vite, donc les valeurs réelles devraient être plus basses.
 
+## Arrivée d'un groupe : coût d'ordonnanceur (3.1.4)
+
+Le simulateur ne facturait pas la **reprise d'un thread** (chaque `Wait` qui se termine), qui a un coût
+fixe dans FiveM même si le thread ne fait rien. Option `RESUME_US` (µs par reprise, 0 par défaut pour
+garder le tableau ci-dessus comparable) et colonne `RESUMES` (total, pire image) en sortie brute.
+Scénario `cli_group` : 12 véhicules en rafales de la file serveur (4 par passage, 8/s), entités visibles
+chez le client `ENTITY_DELAY_MS` après l'événement, `qbxp:ready` publié à chaque acquittement.
+
+| Version | Délai entité | Reprises (pire image) | Pire 1 s, 0 µs | Pire 1 s, 10 µs | Pire image, 10 µs |
+|---|---:|---:|---:|---:|---:|
+| 3.1.2 | 400 ms | 104 (4) | 0.015 | 0.025 | 0.397 |
+| 3.1.3 | 400 ms | 134 (8) | 0.014 | 0.031 | 0.233 |
+| 3.1.4 | 400 ms | 55 (5) | 0.015 | 0.020 | 0.128 |
+| 3.1.2 | 1 500 ms | 328 (8) | 0.015 | 0.044 | 0.440 |
+| 3.1.3 | 1 500 ms | 358 (8) | 0.016 | 0.047 | 0.198 |
+| 3.1.4 | 1 500 ms | 78 (5) | 0.014 | 0.021 | 0.135 |
+
+Lecture : le code Lua lui-même coûte autant dans les trois versions (colonne 0 µs) ; l'écart vient des
+threads. 3.1.2 appliquait tout dans la même image (pire image la plus haute) ; 3.1.3 étalait mais avec
+un thread par véhicule qui scrutait, puis tournait à `Wait(0)`, plus un thread par `qbxp:ready` : le coût
+durait tant que les entités n'étaient pas arrivées. 3.1.4 : une file, une scrutation commune, arrêtée
+dès qu'elle est vide. Reproduire : `ENTITY_DELAY_MS=1500 RESUME_US=10 lua5.4 tools/resmon_sim.lua cli_group`.
+
 ## Méthode
 - Le code réel du script tourne sur un runtime FiveM simulé (`tools/sim/`).
 - **Mesure reproductible.** Le temps CPU réel d'une machine partagée a des pointes aléatoires de

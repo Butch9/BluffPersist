@@ -295,20 +295,72 @@ do
   R.advance(200)
   check('gel du staff levé : véhicule dégelé', ef.frozen == false)
 
-  -- Quatre véhicules qui apparaissent ensemble : props appliquées à au moins 16 ms d'écart.
+  -- Dégel immédiat, dans le handler, sans thread par véhicule (3.1.3 : un thread par changement).
+  local vi, ei = newVehicle('GEL00003')
+  ei.frozen = true; ei.state['qbxp:ready'] = true
+  local threads0 = #R.threads
+  R.stateHandlers['qbxp:ready'](('entity:%d'):format(vi), 'qbxp:ready', true)
+  check('dégel immédiat dans le handler', ei.frozen == false)
+  check('dégel : aucun thread créé', #R.threads == threads0, #R.threads - threads0)
+
+  -- Entité pas encore là pour plusieurs state bags : UN thread commun, arrêté une fois vide.
+  local bags = {}
+  local oldFrom = GetEntityFromStateBagName
+  local absent = {}
+  GetEntityFromStateBagName = function(name) if absent[name] then return 0 end return oldFrom(name) end
+  local late = {}
+  for i = 1, 5 do
+    local vl, el = newVehicle(('GELTARD%d'):format(i))
+    el.frozen = true; el.state['qbxp:ready'] = true
+    late[i] = el
+    bags[i] = ('entity:%d'):format(vl)
+    absent[bags[i]] = true
+    R.stateHandlers['qbxp:ready'](bags[i], 'qbxp:ready', true)
+  end
+  check('5 entités en retard : un seul thread d\'attente', #R.threads == threads0 + 1, #R.threads - threads0)
+  for i = 1, 5 do absent[bags[i]] = nil end
+  R.advance(300)
+  local allThawed = true
+  for i = 1, 5 do allThawed = allThawed and late[i].frozen == false end
+  check('entités en retard dégelées à leur arrivée', allThawed)
+  check('thread d\'attente arrêté une fois la liste vide', #R.threads == threads0, #R.threads - threads0)
+  GetEntityFromStateBagName = oldFrom
+
+  -- Six applications reçues avant que les entités existent chez nous : UNE file, pas un thread
+  -- par véhicule qui scrute puis tourne à Wait(0) en attendant son tour (3.1.3).
   local set, temps = lib.setVehicleProperties, {}
   lib.setVehicleProperties = function(v, pr) temps[#temps + 1] = GetGameTimer(); return set(v, pr) end
   local acks0 = countServerEvents('bluff-persist:server:applied')
-  for i = 1, 4 do
-    local vx, ex = newVehicle(('ETAL000%d'):format(i))
+  local pending = {}
+  local oldExist = NetworkDoesNetworkIdExist
+  NetworkDoesNetworkIdExist = function(id) if pending[id] then return false end return oldExist(id) end
+  for i = 1, 6 do
+    local _, ex = newVehicle(('ETAL000%d'):format(i))
+    pending[ex.netId] = true
     R.serverSends('bluff-persist:client:apply', ex.netId, 500 + i, stored, nil, 0)
   end
+  R.advance(200)
+  check('6 applications en attente : un seul thread', #R.threads == threads0 + 1, #R.threads - threads0)
+  -- les reprises de threads sur 200 ms : la file scrute toutes les 50 ms (≈ 4), pas 6 × 4 ni 6 / image
+  local resumes, oldResume = 0, coroutine.resume
+  coroutine.resume = function(...) resumes = resumes + 1 return oldResume(...) end
+  R.advance(200)
+  coroutine.resume = oldResume
+  check('file en attente : scrutation lente commune (≤ 5 reprises / 200 ms)', resumes <= 5, resumes)
+  pending = {}
+  NetworkDoesNetworkIdExist = oldExist
   R.advance(1000)
   lib.setVehicleProperties = set
   local ecartMin = math.huge
   for i = 2, #temps do ecartMin = math.min(ecartMin, temps[i] - temps[i - 1]) end
-  check('applications étalées : 4 acquittées', countServerEvents('bluff-persist:server:applied') == acks0 + 4)
-  check('applications étalées : au moins 16 ms entre deux', #temps == 4 and ecartMin >= 16, ecartMin)
+  check('applications étalées : 6 acquittées', countServerEvents('bluff-persist:server:applied') == acks0 + 6)
+  check('applications étalées : au plus une par image', #temps == 6 and ecartMin > 0, ecartMin)
+  check('file vidée : plus aucun thread actif', #R.threads == threads0, #R.threads - threads0)
+  -- Entité jamais arrivée : retirée de la file après le délai, le thread s'arrête.
+  local ghost = 987654
+  R.serverSends('bluff-persist:client:apply', ghost, 777, stored, nil, 0)
+  R.advance(3500)
+  check('entité jamais arrivée : file vidée après le délai', #R.threads == threads0, #R.threads - threads0)
 end
 
 -------------------------------------------------------------------------------

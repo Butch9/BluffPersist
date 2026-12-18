@@ -334,6 +334,9 @@ Pour le serveur : `/pprofile` (temps par phase) et le profiler FXServer (`profil
 
 ### R.2 Client en action
 - ▶ `/ploadtest 400` puis s'éloigner (> 300 m) et revenir au milieu. ✔ ≤ `0.02` pendant le chargement (≈ 10 s pour 80 véhicules).
+- ▶ Arriver près d'un groupe de 8–12 véhicules persistants (ou `/ploadtest 12` puis revenir). ✔ pic resmon
+  bref (≤ 1 s), pas de plateau de 2–3 s ; avec `Debug`, une seule ligne `[DIAG] arrivée terminée` en F8
+  (durée ≈ temps d'arrivée des entités, props ≈ quelques ms au total).
 - ▶ Descendre d'un véhicule accidenté. ✔ pic ≤ `0.02`.
 - ▶ Fusillade près de véhicules. ✔ ≤ `0.02`.
 

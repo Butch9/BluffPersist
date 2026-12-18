@@ -26,6 +26,11 @@
 ]]
 local P = {
     nativeUs = tonumber(os.getenv('NATIVE_US')) or 0.5,
+    -- coût fixe de l'ordonnanceur FiveM par reprise de thread (Wait qui se termine), hors code
+    -- du thread : un `while true do Wait(0) end` vide coûte ≈ 0,005–0,01 ms par image en jeu
+    resumeUs = tonumber(os.getenv('RESUME_US')) or 0,
+    resumes = 0,     -- reprises de threads pendant la mesure
+    peakResumes = 0, -- pire nombre de reprises dans une image
     -- coût du ramasse-miettes par octet alloué par le script (allocation + collecte)
     gcNsPerByte = tonumber(os.getenv('GC_NS_PER_BYTE')) or 2,
     stubKb = 0,      -- Ko alloués par les stubs dans l'image courante (exclus)
@@ -184,7 +189,7 @@ function P.install(R)
         local target = R.now + ms
         while R.now < target do
             P.stub, P.natives, P.calls, P.stubKb = 0, 0, 0, 0
-            local lua, kb = 0, 0
+            local lua, kb, nres = 0, 0, 0
             local instrFrame0, stubInstr0 = P.instr, P.stubInstr
             local i = 1
             while i <= #R.threads do
@@ -207,6 +212,7 @@ function P.install(R)
                     local stub0, nat0, calls0 = P.stub, P.natives, P.calls
                     local ok, res = coroutine.resume(t.co)
                     local dt = clock() - t0
+                    nres = nres + 1
                     lua = lua + dt
                     kb = kb + (collectgarbage('count') - m0)
                     if P.peaks and P.recording then
@@ -237,6 +243,7 @@ function P.install(R)
             local ownInstr = math.max(0, (P.instr - instrFrame0) - (P.stubInstr - stubInstr0))
             local luaMs = math.max(0, lua - P.stub - P.calls * P.residualUs / 1e6) * 1000
             local otherMs = P.natives * P.nativeUs / 1000 + ownKb * 1024 * P.gcNsPerByte / 1e6
+                + nres * P.resumeUs / 1000
             local cost = luaMs + otherMs
             if P.recording then
                 P.frames[#P.frames + 1] = cost
@@ -245,6 +252,8 @@ function P.install(R)
                 P.fOther[#P.fOther + 1] = otherMs
                 P.nativeTotal = P.nativeTotal + P.natives
                 P.allocKb = P.allocKb + ownKb
+                P.resumes = P.resumes + nres
+                if nres > P.peakResumes then P.peakResumes = nres end
             end
             R.now = R.now + step
             -- collecte hors mesure dès que le tas a grossi de 1 Mo (un tas qui grossit
@@ -262,6 +271,7 @@ end
 function P.start()
     P.frames, P.nativeTotal, P.recording, P.allocKb = {}, 0, true, 0
     P.fInstr, P.fLua, P.fOther = {}, {}, {}
+    P.resumes, P.peakResumes = 0, 0
 end
 
 --- Moyenne, pire moyenne glissante sur ~1 s et pire image d'une suite de coûts.
@@ -302,6 +312,8 @@ function P.stop()
         allocKbPerSec = seconds > 0 and P.allocKb / seconds or 0,
         luaTotalMs = luaTotal,                 -- temps Lua propre du script (niveau)
         instrTotal = instrTotal,               -- instructions comptées (COUNT_INSTR=1)
+        resumes = P.resumes,                   -- reprises de threads (coût d'ordonnanceur)
+        peakResumes = P.peakResumes,           -- pire nombre de reprises dans une image
     }
 end
 

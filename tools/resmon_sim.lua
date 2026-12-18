@@ -312,6 +312,53 @@ scenario('cli_deform', 'client', 'action', 'Réapparition de 10 véhicules défo
     return P.stop()
 end)
 
+-- Arrivée d'un groupe : le serveur crée les véhicules ensemble, ils reçoivent leur propriétaire en
+-- même temps, donc les applications arrivent par rafales (spawnBudget par passage de file, plafonné
+-- par joueur et par seconde) ; chaque acquittement publie qbxp:ready, que le client reçoit aussi.
+scenario('cli_group', 'client', 'action', 'Arrivée d\'un groupe de 12 véhicules (rafales de la file serveur, entités visibles 400 ms après l\'événement)', function()
+    local R, P, config = clientSetup()
+    local U = require 'shared.utils'
+    local stored = U.canonicalJson({ p = realisticProps(), x = {} })
+    local st = config.Streaming
+    local burst = math.min(st.spawnBudget, st.maxSpawnsPerPlayerPerSecond)
+    -- l'événement arrive avant l'entité chez le client (cas réel : création réseau en cours)
+    local visibleAt, exists = {}, NetworkDoesNetworkIdExist
+    NetworkDoesNetworkIdExist = function(id) return (visibleAt[id] or 0) <= R.now and exists(id) end
+    local delay = tonumber(os.getenv('ENTITY_DELAY_MS')) or 400
+    local seen = 0
+    local function publishReady()
+        for i = seen + 1, #R.serverEvents do
+            local ev = R.serverEvents[i]
+            if ev.name == 'bluff-persist:server:applied' then
+                local veh = NetworkGetEntityFromNetworkId(ev.args[1])
+                R.entities[veh].frozen = false -- dégel serveur à l'acquittement
+                local h = R.stateHandlers['qbxp:ready'] -- absent avant 3.1.3
+                if h then h(('entity:%d'):format(veh), 'qbxp:ready', true) end
+            end
+        end
+        seen = #R.serverEvents
+    end
+    P.start()
+    -- passages de la file toutes les queueInterval ms, burst véhicules par passage, au plus
+    -- maxSpawnsPerPlayerPerSecond par seconde glissante pour ce joueur
+    local sent, times = 0, {}
+    while sent < 12 do
+        local recent = 0
+        for _, t in ipairs(times) do if R.now - t < 1000 then recent = recent + 1 end end
+        for _ = 1, math.min(burst, st.maxSpawnsPerPlayerPerSecond - recent, 12 - sent) do
+            sent = sent + 1
+            times[#times + 1] = R.now
+            local _, e = R.newVehicle(('GRP%05d'):format(sent), 50.0 + sent, 0.0, 30.0)
+            e.state.persistentId, e.frozen = sent, true
+            visibleAt[e.netId] = R.now + delay
+            R.serverSends('bluff-persist:client:apply', e.netId, sent, stored, nil, 0)
+        end
+        for _ = 1, 10 do R.advance(st.queueInterval / 10) publishReady() end
+    end
+    for _ = 1, 50 do R.advance(100) publishReady() end
+    return P.stop()
+end)
+
 scenario('cli_exit', 'client', 'action', 'Sortie d\'un véhicule persistant accidenté (snapshot + déformation)', function()
     local R, P = clientSetup()
     local veh, e = R.newVehicle('EXIT0001')
@@ -396,6 +443,7 @@ if only then
         ff:close()
     end
     print(('LUA %.6f %d'):format(r.luaTotalMs, r.instrTotal))
+    print(('RESUMES %d %d'):format(r.resumes or 0, r.peakResumes or 0))
     print(('RESULT %s %s %s %s %s %s %s'):format(fmt(r.avg), fmt(r.peak1s), fmt(r.peakFrame), fmt(r.cpuPerSec), ('%.0f'):format(r.nativesPerSec), ('%.0f'):format(r.seconds), ('%.1f'):format(r.allocKbPerSec)))
     os.exit(0)
 end

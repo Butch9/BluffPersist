@@ -4,6 +4,28 @@ Format : une section par version (voir `version` dans `fxmanifest.lua`).
 Les versions suivent [SemVer](https://semver.org/lang/fr/) : majeure = changement incompatible
 (config, base, exports), mineure = fonctionnalité, correctif = bug.
 
+## 3.1.4 — 2026-12-18
+
+### Corrigé
+- Pic de resmon client **plus long** depuis 3.1.3 à l'arrivée d'un groupe de véhicules (même hauteur,
+  2–3 s au lieu de 1 s). L'étalement de 3.1.3 ne réduisait pas le travail, il ajoutait des threads :
+  chaque véhicule avait le sien, qui scrutait l'entité toutes les 50 ms puis tournait à `Wait(0)` en
+  attendant son tour, et chaque `qbxp:ready` créait un thread de plus chez chaque client. Le coût
+  d'ordonnanceur grandissait avec le nombre de véhicules et durait tant que les entités n'étaient pas
+  arrivées. Désormais :
+  - une **file unique** : application immédiate si l'entité est déjà là, sinon un seul thread scrute
+    toutes les entités attendues (50 ms), démarre au plus une application par image, et s'arrête dès que
+    la file est vide (entité jamais arrivée : retirée après 3 s, le serveur réessaie) ;
+  - dégel (`qbxp:ready`, `qbxp:frozen`) et invincibilité (`qbxp:inv`) appliqués **dans le handler**,
+    sans thread ; une entité pas encore là passe par une liste d'attente commune (un thread, arrêté
+    quand elle est vide).
+- Simulation : groupe de 12 véhicules dont les entités arrivent 1,5 s après l'événement, 10 µs par
+  reprise de thread : reprises 358 → 78, pire seconde 0,047 → 0,021 ms (docs/RESMON.md).
+
+### Diagnostic
+- Avec `Debug` : une ligne `[DIAG] arrivée terminée` par arrivée de groupe (nombre de véhicules,
+  durée, coût des props et de la position, durée de la déformation) pour comparer avec resmon en jeu.
+
 ## 3.1.3 — 2026-12-18
 
 ### Corrigé

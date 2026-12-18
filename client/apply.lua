@@ -15,18 +15,6 @@ local Apply = {
     suppressDamage = {},
 }
 
-local function waitEntity(netId, timeout)
-    local deadline = GetGameTimer() + timeout
-    while GetGameTimer() < deadline do
-        if NetworkDoesNetworkIdExist(netId) then
-            local veh = NetToVeh(netId)
-            if veh ~= 0 and DoesEntityExist(veh) then return veh end
-        end
-        Wait(50)
-    end
-    return nil
-end
-
 --- Rallume le moteur d'un véhicule sans conducteur, et le maintient allumé : GTA peut le couper
 --- juste après l'apparition (entité encore gelée, réglages appliqués ensuite). Quelques essais
 --- espacés, arrêtés dès qu'un conducteur est au volant (c'est alors lui qui décide).
@@ -97,21 +85,19 @@ function Apply.validatePosition(vehicle)
     return nil
 end
 
---- Étale le travail lourd (props) : au plus une application toutes les ESPACEMENT_MS, même si
---- plusieurs véhicules apparaissent ensemble (sinon pic de resmon à l'apparition d'un groupe).
-local ESPACEMENT_MS <const> = 16
-local prochainTour = 0
-local function attendreTour()
-    while GetGameTimer() < prochainTour do Wait(0) end
-    prochainTour = GetGameTimer() + ESPACEMENT_MS
-end
+-- Profilage [DIAG] (Debug seulement) : coût Lua de chaque étape d'une application, et bilan
+-- quand la file se vide (durée de l'arrivée d'un groupe, pire application). Horloge haute
+-- résolution de CfxLua (os.nanotime) ; os.clock (temps CPU du processus) seulement à défaut
+-- (le runtime client peut ne pas exposer os : repli sur GetGameTimer)
+local clock = (os and os.nanotime) and function() return os.nanotime() / 1e9 end
+    or (os and os.clock) or function() return GetGameTimer() / 1000 end
+local prof = { n = 0, worst = 0.0, props = 0.0, deform = 0, pos = 0.0, t0 = 0, last = 0, timer = false }
 
-RegisterNetEvent('bluff-persist:client:apply', function(netId, token, propsJson, deform, flags)
-    local vehicle = waitEntity(netId, 3000)
-    if not vehicle or NetworkGetEntityOwner(vehicle) ~= cache.playerId then return end
-    attendreTour()
+--- Applique les données d'un véhicule dont on est propriétaire réseau (thread propre :
+--- la déformation et la collision peuvent attendre).
+local function applyVehicle(vehicle, netId, token, propsJson, deform, flags)
+    local c0 = clock()
     if not DoesEntityExist(vehicle) or NetworkGetEntityOwner(vehicle) ~= cache.playerId then return end
-
     local data
     if type(propsJson) == 'string' and propsJson ~= '' then
         local ok, decoded = pcall(json.decode, propsJson)
@@ -123,10 +109,14 @@ RegisterNetEvent('bluff-persist:client:apply', function(netId, token, propsJson,
         Bridge.fuel.set(vehicle, data.p.fuelLevel)
         if type(data.x) == 'table' and data.x.mileage then Bridge.mileage.set(vehicle, data.x.mileage) end
     end
+    local cpu = clock() - c0
+    prof.props = prof.props + cpu
 
     if type(deform) == 'string' and deform ~= '' then
         Apply.suppressDamage[vehicle] = GetGameTimer() + 60000
+        local d0 = GetGameTimer()
         Deform.apply(vehicle, deform)
+        prof.deform = prof.deform + (GetGameTimer() - d0) -- durée, attentes entre chocs comprises
         -- SetVehicleDamage modifie aussi les santés et peut casser des éléments :
         -- on ré-applique l'état d'usure enregistré.
         if data and type(data.p) == 'table' and DoesEntityExist(vehicle) then
@@ -139,7 +129,9 @@ RegisterNetEvent('bluff-persist:client:apply', function(netId, token, propsJson,
     end
 
     if not DoesEntityExist(vehicle) or NetworkGetEntityOwner(vehicle) ~= cache.playerId then return end
+    local p0 = clock()
     local correction = Apply.validatePosition(vehicle)
+    prof.pos = prof.pos + (clock() - p0)
 
     -- Dégel local dès la position validée (le serveur dégèle aussi à l'acquittement) : un véhicule
     -- resté gelé ne roule plus et son moteur ne démarre pas. Sauf gel voulu par le staff.
@@ -157,49 +149,157 @@ RegisterNetEvent('bluff-persist:client:apply', function(netId, token, propsJson,
     end
     U.debug('apply netId=%s ok', netId)
     TriggerServerEvent('bluff-persist:server:applied', netId, token, correction)
+    if config.Debug then
+        prof.n, prof.last = prof.n + 1, GetGameTimer()
+        if cpu > prof.worst then prof.worst = cpu end
+    end
+end
+
+-- File d'application UNIQUE (3.1.4) : un seul thread attend les entités et démarre au plus une
+-- application par image, puis s'arrête dès que la file est vide. En 3.1.3, chaque véhicule avait
+-- son thread qui scrutait l'entité (Wait 50) puis tournait à Wait(0) en attendant son tour :
+-- coût d'ordonnanceur proportionnel au nombre de véhicules, à chaque image, pendant toute l'arrivée.
+local ENTITY_TIMEOUT <const> = 3000 -- ms max pour que l'entité réseau existe chez nous
+local POLL_MS <const> = 50          -- scrutation des entités pas encore là (une seule pour toute la file)
+local queue = {}                    -- { netId, token, props, deform, flags, deadline }
+local worker = false
+local lastStart = -1                -- GetGameTimer() de la dernière application démarrée (= image)
+
+--- Entité du netId si elle existe chez nous, sinon nil.
+local function entityNow(netId)
+    if not NetworkDoesNetworkIdExist(netId) then return nil end
+    local vehicle = NetToVeh(netId)
+    if vehicle ~= 0 and DoesEntityExist(vehicle) then return vehicle end
+    return nil
+end
+
+local function runQueue()
+    while #queue > 0 do
+        local now, started, i = GetGameTimer(), false, 1
+        while i <= #queue do
+            local job = queue[i]
+            local vehicle = now ~= lastStart and entityNow(job[1])
+            if vehicle then
+                table.remove(queue, i)
+                -- plus propriétaire : le serveur renverra l'application au nouveau propriétaire
+                if NetworkGetEntityOwner(vehicle) == cache.playerId then
+                    lastStart = now
+                    CreateThread(function() applyVehicle(vehicle, job[1], job[2], job[3], job[4], job[5]) end)
+                    started = true
+                    break -- au plus une application démarrée par image (lissage du pic)
+                end
+            elseif now > job[6] then
+                table.remove(queue, i) -- entité jamais arrivée : le serveur réessaie après son délai
+            else
+                i = i + 1
+            end
+        end
+        -- une application démarrée et d'autres prêtes : image suivante ; sinon scrutation lente
+        Wait((started and #queue > 0) and 0 or POLL_MS)
+    end
+    worker = false
+end
+
+--- [DIAG] Bilan d'une arrivée : une ligne quand plus rien n'a été appliqué depuis 1 s.
+local function noteProfile()
+    if not config.Debug then return end
+    prof.last = GetGameTimer()
+    if prof.timer then return end
+    prof.timer, prof.t0 = true, prof.last
+    CreateThread(function()
+        repeat Wait(1000) until not worker and GetGameTimer() - prof.last >= 1000
+        prof.timer = false
+        if prof.n == 0 then return end
+        U.debug('[DIAG] arrivée terminée : %d véhicule(s) appliqué(s) en %d ms ; props %.2f ms (pire %.2f ms), position %.2f ms, déformation (durée) %.0f ms',
+            prof.n, prof.last - prof.t0, prof.props * 1000, prof.worst * 1000, prof.pos * 1000, prof.deform)
+        prof.n, prof.worst, prof.props, prof.deform, prof.pos = 0, 0.0, 0.0, 0, 0.0
+    end)
+end
+
+RegisterNetEvent('bluff-persist:client:apply', function(netId, token, propsJson, deform, flags)
+    if type(netId) ~= 'number' then return end
+    -- cas courant : entité déjà là, file vide, rien démarré dans cette image -> tout de suite,
+    -- dans le thread de l'événement (aucun thread ni table en plus)
+    local now = GetGameTimer()
+    if not worker and now ~= lastStart then
+        local vehicle = entityNow(netId)
+        if vehicle then
+            lastStart = now
+            noteProfile()
+            applyVehicle(vehicle, netId, token, propsJson, deform, flags)
+            return
+        end
+    end
+    queue[#queue + 1] = { netId, token, propsJson, deform, flags, GetGameTimer() + ENTITY_TIMEOUT }
+    noteProfile()
+    if not worker then
+        worker = true
+        CreateThread(runQueue)
+    end
 end)
+
+-- State bags d'entité : l'entité existe presque toujours déjà chez nous quand la state bag arrive
+-- (elle est rejouée à l'arrivée de l'entité) : action immédiate, dans le handler, sans thread.
+-- Sinon (rare), une liste d'attente commune, scrutée par UN thread qui s'arrête quand elle est
+-- vide. En 3.1.3, chaque changement créait un thread par véhicule.
+local pendingBags = {} -- bagName -> { fn, deadline }
+local bagWorker = false
+
+local function bagLoop()
+    while next(pendingBags) do
+        Wait(100)
+        local now = GetGameTimer()
+        for bagName, w in pairs(pendingBags) do
+            local entity = GetEntityFromStateBagName(bagName)
+            if entity ~= 0 then
+                pendingBags[bagName] = nil
+                if DoesEntityExist(entity) then w[1](entity) end
+            elseif now > w[2] then
+                pendingBags[bagName] = nil
+            end
+        end
+    end
+    bagWorker = false
+end
+
+local function withEntity(bagName, fn)
+    local entity = GetEntityFromStateBagName(bagName)
+    if entity ~= 0 then
+        pendingBags[bagName] = nil
+        if DoesEntityExist(entity) then fn(entity) end
+        return
+    end
+    pendingBags[bagName] = { fn, GetGameTimer() + 2000 } -- la dernière valeur l'emporte
+    if not bagWorker then
+        bagWorker = true
+        CreateThread(bagLoop)
+    end
+end
 
 -- Dégel sur CHAQUE client qui a l'entité, pas seulement le propriétaire au moment de l'application :
 -- le gel de spawn posé par le serveur pouvait rester chez un autre client, et le véhicule restait
 -- impossible à pousser ou à conduire après une migration de propriétaire. Les state bags sont
 -- rejouées à l'arrivée de l'entité chez un client : un véhicule qui entre dans sa zone est dégelé.
-local function degeler(bagName)
-    CreateThread(function()
-        local entity = GetEntityFromStateBagName(bagName)
-        local deadline = GetGameTimer() + 2000
-        while entity == 0 and GetGameTimer() < deadline do
-            Wait(100)
-            entity = GetEntityFromStateBagName(bagName)
-        end
-        if entity == 0 or not DoesEntityExist(entity) then return end
-        local state = Entity(entity).state
-        if state['qbxp:ready'] and not state['qbxp:frozen'] and IsEntityPositionFrozen(entity) then
-            FreezeEntityPosition(entity, false)
-        end
-    end)
+local function degeler(entity)
+    local state = Entity(entity).state
+    if state['qbxp:ready'] and not state['qbxp:frozen'] and IsEntityPositionFrozen(entity) then
+        FreezeEntityPosition(entity, false)
+    end
 end
 AddStateBagChangeHandler('qbxp:ready', nil, function(bagName, _, value)
-    if value == true then degeler(bagName) end
+    if value == true then withEntity(bagName, degeler) end
 end)
 AddStateBagChangeHandler('qbxp:frozen', nil, function(bagName, _, value)
-    if not value then degeler(bagName) end -- gel staff levé
+    if not value then withEntity(bagName, degeler) end -- gel staff levé
 end)
 
 -- Invincibilité : appliquée localement par chaque client qui a l'entité.
 -- À VÉRIFIER : comportement lors d'une migration de propriétaire.
 AddStateBagChangeHandler('qbxp:inv', nil, function(bagName, _, value)
-    -- l'entité peut ne pas encore exister côté client : attente dans un thread,
-    -- jamais dans le handler lui-même
-    CreateThread(function()
-        local entity = GetEntityFromStateBagName(bagName)
-        local deadline = GetGameTimer() + 2000
-        while entity == 0 and GetGameTimer() < deadline do
-            Wait(100)
-            entity = GetEntityFromStateBagName(bagName)
-        end
-        if entity == 0 then return end
-        SetEntityInvincible(entity, value == true)
-        SetVehicleCanBeVisiblyDamaged(entity, value ~= true)
+    local on = value == true
+    withEntity(bagName, function(entity)
+        SetEntityInvincible(entity, on)
+        SetVehicleCanBeVisiblyDamaged(entity, not on)
     end)
 end)
 

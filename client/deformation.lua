@@ -115,6 +115,7 @@ local function applyPasses(vehicle, data)
     local force = cfg.damageMultiplier / handlingMult
     local s = cfg.positionScale
 
+    local hits, left = 0, 0
     for hit = 1, cfg.maxPasses do
         if not DoesEntityExist(vehicle) then return end
         local worst, worstCur, worstDeficit, remaining = nil, 0, 0, 0
@@ -129,8 +130,9 @@ local function applyPasses(vehicle, data)
                 end
             end
         end
-        U.debug('déformation choc %d : %d/%d points à compléter', hit, remaining, #targets)
+        left = remaining
         if not worst then break end
+        hits = hit
         SetVehicleDamage(vehicle, worst.p.x * s, worst.p.y * s, worst.p.z * s, worstDeficit * force, cfg.radius, true)
         Wait(cfg.passDelay)
         if not DoesEntityExist(vehicle) then return end
@@ -138,32 +140,62 @@ local function applyPasses(vehicle, data)
         local after = #GetVehicleDeformationAtPos(vehicle, worst.p.x, worst.p.y, worst.p.z)
         if after - worstCur < 0.005 then worst.stuck = true end
     end
+    -- une seule ligne par véhicule (3.1.4 : une par choc, coûteuse en F8 avec Debug)
+    U.debug('déformation : %d choc(s), %d/%d point(s) encore en retard', hits, left, #targets)
 end
 
--- Une seule réapplication à la fois : plusieurs véhicules déformés qui apparaissent
--- ensemble sont traités l'un après l'autre (charge client lissée)
-local busy = false
-
---- Ré-applique la déformation (bloquant : plusieurs passes sur quelques frames).
+--- Ré-applique la déformation (bloquant : plusieurs passes, cfg.passDelay entre deux chocs).
+--- Le véhicule est dégelé localement le temps des passes (sans physique active, SetVehicleDamage
+--- n'a aucun effet) et regelé seulement si le staff l'a gelé (statebag qbxp:frozen).
 function Deform.apply(vehicle, data)
     if not cfg.enabled or type(data) ~= 'string' or data == '' then return end
-    local waited = 0
-    while busy and waited < 10000 do
-        Wait(100)
-        waited = waited + 100
-    end
-    busy = true
-    -- Véhicule gelé par le serveur jusqu'à l'acquittement : sans physique active, SetVehicleDamage
-    -- n'a aucun effet. Dégel local le temps des passes (collision déjà chargée) ; il n'est regelé
-    -- que s'il est gelé par le staff (statebag qbxp:frozen), sinon il resterait figé.
     local frozen = IsEntityPositionFrozen(vehicle)
     if frozen then FreezeEntityPosition(vehicle, false) end
     local ok, err = pcall(applyPasses, vehicle, data)
     if frozen and DoesEntityExist(vehicle) and Entity(vehicle).state['qbxp:frozen'] then
         FreezeEntityPosition(vehicle, true)
     end
-    busy = false
     if not ok then U.debug('déformation : %s', tostring(err)) end
 end
+
+-- File de réapplication (3.1.5) : une seule déformation à la fois, APRÈS l'acquittement et le
+-- dégel du véhicule. En 3.1.4, chaque véhicule déformé attendait son tour (jusqu'à 10 s, Wait 100
+-- par véhicule) avant d'être acquitté : il restait gelé tout ce temps, le serveur renvoyait
+-- l'application après applyTimeout (déformation refaite deux fois) puis supprimait le véhicule.
+-- Un seul thread, arrêté dès que la file est vide.
+local jobs = {}   -- { vehicle, data, done(ok) }
+local running = false
+
+local function runJobs()
+    while #jobs > 0 do
+        local job = table.remove(jobs, 1)
+        local vehicle, ok = job[1], false
+        -- seul le propriétaire réseau peut déformer ; un véhicule supprimé ou passé à un autre
+        -- joueur entre-temps est ignoré (la déformation stockée est conservée côté serveur)
+        if DoesEntityExist(vehicle) and NetworkGetEntityOwner(vehicle) == cache.playerId then
+            Deform.apply(vehicle, job[2])
+            ok = DoesEntityExist(vehicle)
+        end
+        if job[3] then job[3](ok) end
+        Wait(cfg.passDelay) -- même rythme qu'entre deux chocs : charge lissée d'un véhicule à l'autre
+    end
+    running = false
+end
+
+--- Met une réapplication en file ; done(ok) est appelé quand elle est faite ou abandonnée.
+function Deform.enqueue(vehicle, data, done)
+    if not cfg.enabled or type(data) ~= 'string' or data == '' then
+        if done then done(false) end
+        return
+    end
+    jobs[#jobs + 1] = { vehicle, data, done }
+    if not running then
+        running = true
+        CreateThread(runJobs)
+    end
+end
+
+--- Nombre de réapplications en attente (tests, diagnostic).
+function Deform.pending() return #jobs end
 
 return Deform

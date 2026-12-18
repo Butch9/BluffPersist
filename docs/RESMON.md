@@ -75,6 +75,21 @@ un thread par véhicule qui scrutait, puis tournait à `Wait(0)`, plus un thread
 durait tant que les entités n'étaient pas arrivées. 3.1.4 : une file, une scrutation commune, arrêtée
 dès qu'elle est vide. Reproduire : `ENTITY_DELAY_MS=1500 RESUME_US=10 lua5.4 tools/resmon_sim.lua cli_group`.
 
+## Retour dans un chunk de 60 véhicules (3.1.5)
+
+Scénario `cli_return60` : 60 véhicules (20 déformés de 25 points), props réelles de la base (mods
+d'origine à -1), rafales de la file serveur (4 par passage, 8/s), entités visibles 300 ms après
+l'événement, propriété réseau connue 400 ms plus tard pour 1 véhicule sur 5, modèle serveur de
+l'acquittement (6 s, 3 essais, puis suppression). 73 s simulées.
+
+| Version | Reprises | Pire 1 s, 0 µs | Pire 1 s, 10 µs | Secondes > 0,02 (10 µs) | Gel le plus long | Renvois serveur | Supprimés |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 3.1.4 | 3 406 | 0.042 | 0.086 | 22 | 13,9 s | 31 | 3 |
+| 3.1.5 | 855 | 0.018–0.022 | 0.028–0.029 | 7–8 | 0,8 s | 0 | 0 |
+
+Reproduire : `RESUME_US=10 lua5.4 tools/resmon_sim.lua cli_return60` (ligne `FROZEN` : gel le plus
+long en ms, jamais dégelés, renvois, supprimés, puis `HOT` = secondes au-dessus de 0,02 ms).
+
 ## Méthode
 - Le code réel du script tourne sur un runtime FiveM simulé (`tools/sim/`).
 - **Mesure reproductible.** Le temps CPU réel d'une machine partagée a des pointes aléatoires de

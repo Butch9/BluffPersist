@@ -25,6 +25,7 @@ end
 require 'client.main'
 local L = require 'shared.locale'
 local Deform = require 'client.deformation'
+local Apply = require 'client.apply'
 local Security = require 'server.security' -- validateur serveur (compatibilité de format)
 
 check('chargement : modules client sans erreur', R.clientNet['bluff-persist:client:apply'] ~= nil)
@@ -359,8 +360,70 @@ do
   -- Entité jamais arrivée : retirée de la file après le délai, le thread s'arrête.
   local ghost = 987654
   R.serverSends('bluff-persist:client:apply', ghost, 777, stored, nil, 0)
-  R.advance(3500)
+  R.advance(5500)
   check('entité jamais arrivée : file vidée après le délai', #R.threads == threads0, #R.threads - threads0)
+end
+
+-------------------------------------------------------------------------------
+-- 5 ter. Retour dans une zone dense (3.1.5) : gel, propriété en retard, props d'origine
+-------------------------------------------------------------------------------
+do
+  local acks0 = countServerEvents('bluff-persist:server:applied')
+  local pending = function() return Deform.pending and Deform.pending() or -1 end
+  local defStr = '5,7,3|5:0.31:0:0;40:0.12:0:0'
+  -- Trois véhicules déformés ensemble : acquittés et dégelés tout de suite ; la déformation suit
+  -- (3.1.4 : chacun attendait la fin de la précédente, gelé et sans acquittement)
+  local ents, set = {}, {}
+  for i = 1, 3 do
+    local vdf, edf = newVehicle(('RETDEF0%d'):format(i))
+    edf.frozen = true
+    ents[i], set[i] = edf, vdf
+    R.serverSends('bluff-persist:client:apply', edf.netId, 900 + i, stored, defStr, 0)
+  end
+  R.advance(300)
+  check('déformés : 3 acquittés en moins de 300 ms', countServerEvents('bluff-persist:server:applied') == acks0 + 3,
+    countServerEvents('bluff-persist:server:applied') - acks0)
+  check('déformés : dégelés sans attendre la déformation', ents[1].frozen == false and ents[2].frozen == false
+    and ents[3].frozen == false)
+  check('déformés : réapplications en file (une à la fois)', pending() >= 1, pending())
+  R.advance(8000)
+  check('déformés : file de déformation vidée', pending() == 0)
+  local ok3 = true
+  for i = 1, 3 do ok3 = ok3 and (ents[i].deform and (ents[i].deform[pts[5]] or 0) >= 0.31 * config.Deformation.tolerance) end
+  check('déformés : les trois déformations réappliquées', ok3)
+  check('déformés : dégâts de nouveau écoutés après la réapplication', Apply.suppressDamage[set[1]] == nil)
+
+  -- Véhicule passé à un autre joueur avant son tour : déformation ignorée, pas de choc
+  local vo, eo = newVehicle('RETDEF04')
+  local calls0 = #R.damageCalls
+  if Deform.enqueue then Deform.enqueue(vo, defStr, nil) end
+  eo.clientOwner = 2
+  R.advance(2000)
+  check('déformation ignorée si plus propriétaire', Deform.enqueue and #R.damageCalls == calls0, #R.damageCalls - calls0)
+
+  -- Propriété connue de notre client 400 ms après l'entité : appliqué quand même, sans attendre le
+  -- renvoi serveur (3.1.4 : travail abandonné, véhicule gelé 6 s)
+  local vl, el = newVehicle('RETOWN01')
+  el.frozen, el.clientOwner = true, 2
+  local acks1 = countServerEvents('bluff-persist:server:applied')
+  R.serverSends('bluff-persist:client:apply', el.netId, 950, stored, nil, 0)
+  R.advance(400)
+  el.clientOwner = nil
+  R.advance(300)
+  check('propriété en retard : appliqué et acquitté', countServerEvents('bluff-persist:server:applied') == acks1 + 1)
+  check('propriété en retard : dégelé', el.frozen == false)
+
+  -- Props : les mods d'origine (-1 / false) ne sont pas réappliqués, le reste oui
+  local vst, est = newVehicle('RETSTK01')
+  local props = { plate = 'RETSTK01', model = est.model, color1 = 34, modEngine = 2, modSpoilers = -1, modTurbo = false,
+    modXenon = true, modRoofLivery = -1, livery = -1, fuelLevel = 50.0 }
+  R.serverSends('bluff-persist:client:apply', est.netId, 960, U.canonicalJson({ p = props }), nil, 0)
+  R.advance(300)
+  local sp
+  for i = #R.setProps, 1, -1 do if R.setProps[i].veh == vst then sp = R.setProps[i].props break end end
+  check('props d\'origine non réappliquées', sp and sp.modSpoilers == nil and sp.modTurbo == nil)
+  check('props modifiées réappliquées', sp and sp.modEngine == 2 and sp.modXenon == true and sp.color1 == 34
+    and sp.livery == -1 and sp.modRoofLivery == -1)
 end
 
 -------------------------------------------------------------------------------

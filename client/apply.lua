@@ -85,6 +85,32 @@ function Apply.validatePosition(vehicle)
     return nil
 end
 
+-- Réglages identiques à ceux d'un véhicule neuf : inutiles à réappliquer. L'entité vient d'être
+-- créée par le serveur (CreateVehicleServerSetter), donc avec les pièces d'origine : chaque mod
+-- à -1 (origine) ou option à false coûtait un natif à ox_lib pour rien (≈ 50 des 86 clés stockées).
+-- Le livery de toit n'est pas dans la liste (sa valeur d'origine dépend du modèle).
+local STOCK_KEYS <const> = {
+    'modSpoilers', 'modFrontBumper', 'modRearBumper', 'modSideSkirt', 'modExhaust', 'modFrame', 'modGrille',
+    'modHood', 'modFender', 'modRightFender', 'modRoof', 'modEngine', 'modBrakes', 'modTransmission',
+    'modHorns', 'modSuspension', 'modArmor', 'modNitrous', 'modTurbo', 'modSubwoofer', 'modSmokeEnabled',
+    'modHydraulics', 'modXenon', 'modFrontWheels', 'modBackWheels', 'modCustomTiresF', 'modCustomTiresR',
+    'modPlateHolder', 'modVanityPlate', 'modTrimA', 'modOrnaments', 'modDashboard', 'modDial',
+    'modDoorSpeaker', 'modSeats', 'modSteeringWheel', 'modShifterLeavers', 'modAPlate', 'modSpeakers',
+    'modTrunk', 'modHydrolic', 'modEngineBlock', 'modAirFilter', 'modStruts', 'modArchCover', 'modAerials',
+    'modTrimB', 'modTank', 'modWindows', 'modDoorR', 'modLivery', 'modLightbar',
+}
+
+--- Retire, en place, les mods restés d'origine (-1 / false) des props décodées pour cette
+--- application (table propre à l'appel : les props stockées ne changent pas). Aucune allocation.
+function Apply.dropStock(props)
+    for i = 1, #STOCK_KEYS do
+        local k = STOCK_KEYS[i]
+        local v = props[k]
+        if v == -1 or v == false then props[k] = nil end
+    end
+    return props
+end
+
 -- Profilage [DIAG] (Debug seulement) : coût Lua de chaque étape d'une application, et bilan
 -- quand la file se vide (durée de l'arrivée d'un groupe, pire application). Horloge haute
 -- résolution de CfxLua (os.nanotime) ; os.clock (temps CPU du processus) seulement à défaut
@@ -105,28 +131,12 @@ local function applyVehicle(vehicle, netId, token, propsJson, deform, flags)
     end
 
     if data and type(data.p) == 'table' then
-        lib.setVehicleProperties(vehicle, data.p)
+        lib.setVehicleProperties(vehicle, Apply.dropStock(data.p))
         Bridge.fuel.set(vehicle, data.p.fuelLevel)
         if type(data.x) == 'table' and data.x.mileage then Bridge.mileage.set(vehicle, data.x.mileage) end
     end
     local cpu = clock() - c0
     prof.props = prof.props + cpu
-
-    if type(deform) == 'string' and deform ~= '' then
-        Apply.suppressDamage[vehicle] = GetGameTimer() + 60000
-        local d0 = GetGameTimer()
-        Deform.apply(vehicle, deform)
-        prof.deform = prof.deform + (GetGameTimer() - d0) -- durée, attentes entre chocs comprises
-        -- SetVehicleDamage modifie aussi les santés et peut casser des éléments :
-        -- on ré-applique l'état d'usure enregistré.
-        if data and type(data.p) == 'table' and DoesEntityExist(vehicle) then
-            local p = data.p
-            lib.setVehicleProperties(vehicle, {
-                bodyHealth = p.bodyHealth, engineHealth = p.engineHealth, tankHealth = p.tankHealth,
-                windows = p.windows, doors = p.doors, tyres = p.tyres,
-            })
-        end
-    end
 
     if not DoesEntityExist(vehicle) or NetworkGetEntityOwner(vehicle) ~= cache.playerId then return end
     local p0 = clock()
@@ -139,12 +149,30 @@ local function applyVehicle(vehicle, netId, token, propsJson, deform, flags)
     if config.Save.restoreEngineState and type(flags) == 'number' and U.hasFlag(flags, U.FLAGS.ENGINE) then
         Apply.restoreEngine(vehicle)
     end
-    if Apply.suppressDamage[vehicle] then
-        Apply.suppressDamage[vehicle] = GetGameTimer() + 3000
-        -- nettoyage même si aucun dégât n'arrive ensuite (pas de fuite)
-        SetTimeout(3500, function()
-            local untilMs = Apply.suppressDamage[vehicle]
-            if untilMs and untilMs <= GetGameTimer() then Apply.suppressDamage[vehicle] = nil end
+
+    -- Déformation APRÈS l'acquittement, dans la file commune (une à la fois) : le véhicule n'attend
+    -- plus gelé son tour, et le serveur ne renvoie plus l'application faute d'acquittement.
+    if type(deform) == 'string' and deform ~= '' then
+        -- SetVehicleDamage déclenche des événements de dégâts : ignorés jusqu'à 3 s après la fin
+        Apply.suppressDamage[vehicle] = GetGameTimer() + 120000
+        local p = data and type(data.p) == 'table' and data.p or nil
+        local queuedAt = GetGameTimer()
+        Deform.enqueue(vehicle, deform, function(ok)
+            prof.deform = prof.deform + (GetGameTimer() - queuedAt) -- attente + chocs
+            -- SetVehicleDamage modifie aussi les santés et peut casser des éléments :
+            -- on ré-applique l'état d'usure enregistré.
+            if ok and p and DoesEntityExist(vehicle) then
+                lib.setVehicleProperties(vehicle, {
+                    bodyHealth = p.bodyHealth, engineHealth = p.engineHealth, tankHealth = p.tankHealth,
+                    windows = p.windows, doors = p.doors, tyres = p.tyres,
+                })
+            end
+            Apply.suppressDamage[vehicle] = GetGameTimer() + 3000
+            -- nettoyage même si aucun dégât n'arrive ensuite (pas de fuite)
+            SetTimeout(3500, function()
+                local untilMs = Apply.suppressDamage[vehicle]
+                if untilMs and untilMs <= GetGameTimer() then Apply.suppressDamage[vehicle] = nil end
+            end)
         end)
     end
     U.debug('apply netId=%s ok', netId)
@@ -159,7 +187,9 @@ end
 -- application par image, puis s'arrête dès que la file est vide. En 3.1.3, chaque véhicule avait
 -- son thread qui scrutait l'entité (Wait 50) puis tournait à Wait(0) en attendant son tour :
 -- coût d'ordonnanceur proportionnel au nombre de véhicules, à chaque image, pendant toute l'arrivée.
-local ENTITY_TIMEOUT <const> = 3000 -- ms max pour que l'entité réseau existe chez nous
+-- ms max pour que l'entité existe chez nous ET que nous en soyons propriétaire, sous l'applyTimeout
+-- serveur (6 s) : au-delà, le serveur renvoie l'application au propriétaire du moment
+local ENTITY_TIMEOUT <const> = 5000
 local POLL_MS <const> = 50          -- scrutation des entités pas encore là (une seule pour toute la file)
 local queue = {}                    -- { netId, token, props, deform, flags, deadline }
 local worker = false
@@ -179,15 +209,15 @@ local function runQueue()
         while i <= #queue do
             local job = queue[i]
             local vehicle = now ~= lastStart and entityNow(job[1])
-            if vehicle then
+            -- propriété pas encore connue de notre client (le serveur nous a désignés, la
+            -- synchronisation suit) : le travail reste en file jusqu'au délai (3.1.4 l'abandonnait,
+            -- le véhicule restait gelé jusqu'au renvoi serveur, 6 s plus tard)
+            if vehicle and NetworkGetEntityOwner(vehicle) == cache.playerId then
                 table.remove(queue, i)
-                -- plus propriétaire : le serveur renverra l'application au nouveau propriétaire
-                if NetworkGetEntityOwner(vehicle) == cache.playerId then
-                    lastStart = now
-                    CreateThread(function() applyVehicle(vehicle, job[1], job[2], job[3], job[4], job[5]) end)
-                    started = true
-                    break -- au plus une application démarrée par image (lissage du pic)
-                end
+                lastStart = now
+                CreateThread(function() applyVehicle(vehicle, job[1], job[2], job[3], job[4], job[5]) end)
+                started = true
+                break -- au plus une application démarrée par image (lissage du pic)
             elseif now > job[6] then
                 table.remove(queue, i) -- entité jamais arrivée : le serveur réessaie après son délai
             else
@@ -223,7 +253,7 @@ RegisterNetEvent('bluff-persist:client:apply', function(netId, token, propsJson,
     local now = GetGameTimer()
     if not worker and now ~= lastStart then
         local vehicle = entityNow(netId)
-        if vehicle then
+        if vehicle and NetworkGetEntityOwner(vehicle) == cache.playerId then
             lastStart = now
             noteProfile()
             applyVehicle(vehicle, netId, token, propsJson, deform, flags)

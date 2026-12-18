@@ -359,6 +359,116 @@ scenario('cli_group', 'client', 'action', 'Arrivée d\'un groupe de 12 véhicule
     return P.stop()
 end)
 
+-- Retour dans un chunk de 60 véhicules (/car puis /persist) dont 20 déformés : props réelles
+-- (mods d'origine à -1, comme en base), rafales de la file serveur, entités visibles en retard,
+-- propriété réseau connue du client un peu après l'entité (1 sur 5), modèle serveur de
+-- l'acquittement (délai applyTimeout, 3 essais, puis suppression). Lignes supplémentaires :
+-- FROZEN pire durée de gel (ms), véhicules jamais dégelés, renvois serveur, suppressions.
+local function realProps()
+    local p = { plate = 'X', model = 1, bodyHealth = 427.0, engineHealth = 976.0, tankHealth = 999.0,
+        fuelLevel = 65.0, oilLevel = 5.0, dirtLevel = 6.0, color1 = 34, color2 = 34, pearlescentColor = 33,
+        interiorColor = 0, dashboardColor = 0, wheelColor = 156, livery = -1, lockState = 1, plateIndex = 3,
+        paintType1 = 7, paintType2 = 7, extras = { ['10'] = 1, ['12'] = 1 }, doors = {}, tyres = {},
+        neonColor = { 255, 0, 255 }, neonEnabled = { false, false, false, false }, tyreSmokeColor = { 255, 255, 255 },
+        bulletProofTyres = true, driftTyres = false, modRoofLivery = -1 }
+    for _, k in ipairs({ 'APlate', 'Aerials', 'AirFilter', 'ArchCover', 'Armor', 'BackWheels', 'Brakes', 'Dashboard',
+        'Dial', 'DoorR', 'DoorSpeaker', 'Engine', 'EngineBlock', 'Exhaust', 'Fender', 'Frame', 'FrontBumper',
+        'FrontWheels', 'Grille', 'Hood', 'Horns', 'Hydrolic', 'Lightbar', 'Livery', 'Nitrous', 'Ornaments',
+        'PlateHolder', 'RearBumper', 'RightFender', 'Roof', 'Seats', 'ShifterLeavers', 'SideSkirt', 'Speakers',
+        'Spoilers', 'SteeringWheel', 'Struts', 'Subwoofer', 'Suspension', 'Tank', 'Transmission', 'TrimA',
+        'TrimB', 'Trunk', 'VanityPlate', 'Windows' }) do p['mod' .. k] = -1 end
+    for _, k in ipairs({ 'CustomTiresF', 'CustomTiresR', 'Hydraulics', 'SmokeEnabled', 'Turbo', 'Xenon' }) do
+        p['mod' .. k] = false
+    end
+    p.modEngine, p.modBrakes = 2, 1
+    return p
+end
+
+scenario('cli_return60', 'client', 'action', 'Retour dans un chunk de 60 véhicules (20 déformés, entités et propriété en retard)', function()
+    local R, P, config = clientSetup()
+    local U = require 'shared.utils'
+    local stored = U.canonicalJson({ p = realProps(), x = {} })
+    local parts = {}
+    for i = 1, 25 do parts[#parts + 1] = ('%d:%.2f:0:%.2f'):format(i * 3, 0.05 + (i % 5) * 0.05, -0.02) end
+    local deform = '5,7,3|' .. table.concat(parts, ';')
+    local st = config.Streaming
+    local N = tonumber(os.getenv('N_VEH')) or 60
+    local delay = tonumber(os.getenv('ENTITY_DELAY_MS')) or 300
+    local visibleAt, ownerAt, exists, ownerOf = {}, {}, NetworkDoesNetworkIdExist, NetworkGetEntityOwner
+    NetworkDoesNetworkIdExist = function(id) return (visibleAt[id] or 0) <= R.now and exists(id) end
+    NetworkGetEntityOwner = function(h)
+        local e = R.entities[h]
+        if e and (ownerAt[e.netId] or 0) > R.now then return -1 end
+        return ownerOf(h)
+    end
+    local recs, byNet = {}, {}
+    local seen, resends, deleted = 0, 0, 0
+    local function send(r)
+        r.token, r.sentAt, r.tries = r.token + 1000, R.now, r.tries + 1
+        R.serverSends('bluff-persist:client:apply', r.e.netId, r.token, stored, r.deformed and deform or nil, 0)
+    end
+    local function serverTick()
+        for i = seen + 1, #R.serverEvents do
+            local ev = R.serverEvents[i]
+            local r = ev.name == 'bluff-persist:server:applied' and byNet[ev.args[1]]
+            if r and not r.acked and ev.args[2] == r.token then
+                r.acked = true
+                r.e.frozen = false -- dégel serveur à l'acquittement
+                local h = R.stateHandlers['qbxp:ready']
+                if h then h(('entity:%d'):format(r.veh), 'qbxp:ready', true) end
+            end
+        end
+        seen = #R.serverEvents
+        for _, r in ipairs(recs) do
+            if not r.acked and not r.deleted and R.now - r.sentAt >= config.Streaming.applyTimeout then
+                if r.tries >= config.Streaming.applyRetries then
+                    r.deleted, deleted = true, deleted + 1
+                else
+                    resends = resends + 1
+                    send(r)
+                end
+            end
+            if r.e.frozen == false and not r.unfrozenAt then r.unfrozenAt = R.now end
+        end
+    end
+    P.start()
+    local sent, times = 0, {}
+    while sent < N do
+        local recent = 0
+        for _, t in ipairs(times) do if R.now - t < 1000 then recent = recent + 1 end end
+        for _ = 1, math.min(st.spawnBudget, st.maxSpawnsPerPlayerPerSecond - recent, N - sent) do
+            sent = sent + 1
+            times[#times + 1] = R.now
+            local veh, e = R.newVehicle(('RET%05d'):format(sent), 50.0 + sent, 0.0, 30.0)
+            e.state.persistentId, e.frozen = sent, true
+            visibleAt[e.netId] = R.now + delay
+            if sent % 5 == 0 then ownerAt[e.netId] = R.now + delay + 400 end
+            local r = { veh = veh, e = e, token = sent, tries = 0, deformed = sent % 3 == 0, spawnedAt = R.now }
+            recs[#recs + 1], byNet[e.netId] = r, r
+            send(r)
+        end
+        for _ = 1, 10 do R.advance(st.queueInterval / 10) serverTick() end
+    end
+    for _ = 1, 600 do R.advance(100) serverTick() end -- 60 s
+    local res = P.stop()
+    local worst, never = 0, 0
+    for _, r in ipairs(recs) do
+        if not r.deleted then
+            if r.unfrozenAt then worst = math.max(worst, r.unfrozenAt - r.spawnedAt) else never = never + 1 end
+        end
+    end
+    -- durée du pic : secondes dont la moyenne dépasse 0,02 ms par image
+    local f, per, hot = require('tools.sim.profiler').frames, 60, 0
+    for i = 1, #f, per do
+        local acc = 0
+        for j = i, math.min(i + per - 1, #f) do acc = acc + f[j] end
+        if acc / per > 0.02 then hot = hot + 1 end
+    end
+    print(('FROZEN %d %d %d %d HOT %d'):format(math.floor(worst), never, resends, deleted, hot))
+    NetworkDoesNetworkIdExist, NetworkGetEntityOwner = exists, ownerOf
+    return res
+end)
+
 scenario('cli_exit', 'client', 'action', 'Sortie d\'un véhicule persistant accidenté (snapshot + déformation)', function()
     local R, P = clientSetup()
     local veh, e = R.newVehicle('EXIT0001')

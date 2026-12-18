@@ -4,6 +4,27 @@ Format : une section par version (voir `version` dans `fxmanifest.lua`).
 Les versions suivent [SemVer](https://semver.org/lang/fr/) : majeure = changement incompatible
 (config, base, exports), mineure = fonctionnalité, correctif = bug.
 
+## 3.1.5 — 2026-12-18
+
+### Corrigé
+- Véhicules **restés gelés** plusieurs secondes, puis parfois supprimés et recréés, au retour dans
+  un chunk dense (60 véhicules dont 20 accidentés) :
+  - un véhicule déformé attendait la fin de la déformation précédente (jusqu'à 10 s) **avant** d'être
+    acquitté : gelé tout ce temps, puis le serveur renvoyait l'application après 6 s (déformation
+    refaite), et la supprimait au 3ᵉ essai. La déformation est maintenant réappliquée **après**
+    l'acquittement et le dégel, dans une file commune (un thread, une à la fois) ;
+  - une application reçue avant que notre client se sache propriétaire de l'entité était abandonnée :
+    le véhicule restait gelé jusqu'au renvoi serveur (6 s). Elle reste en file jusqu'à 5 s.
+- Simulation (`cli_return60`) : gel le plus long 13,9 s → 0,8 s ; renvois serveur 31 → 0 ; véhicules
+  supprimés 3 → 0.
+
+### Optimisé
+- Pics de resmon au retour dans la zone : les mods restés d'origine (-1 / false, ≈ 50 des 86 clés
+  stockées) ne sont plus réappliqués à une entité neuve (un natif ox_lib de moins par clé), sans
+  copie de table ; plus de ligne de debug par choc de déformation.
+- Simulation `cli_return60`, 10 µs par reprise de thread : pire seconde 0,086 → 0,028 ms, secondes
+  au-dessus de 0,02 ms 22 → 7–8, reprises de threads 3 406 → 855 (docs/RESMON.md).
+
 ## 3.1.4 — 2026-12-18
 
 ### Corrigé

@@ -337,6 +337,10 @@ Pour le serveur : `/pprofile` (temps par phase) et le profiler FXServer (`profil
 - ▶ Arriver près d'un groupe de 8–12 véhicules persistants (ou `/ploadtest 12` puis revenir). ✔ pic resmon
   bref (≤ 1 s), pas de plateau de 2–3 s ; avec `Debug`, une seule ligne `[DIAG] arrivée terminée` en F8
   (durée ≈ temps d'arrivée des entités, props ≈ quelques ms au total).
+- ▶ 50–60 véhicules (`/car` puis `/persist`, une partie accidentée) dans un même chunk ; s'éloigner
+  (> 350 m) puis revenir. ✔ aucun véhicule resté gelé (tous poussables dès leur apparition), les
+  accidentés se cabossent l'un après l'autre ; console serveur sans `essai 2` ni `échec` ; pic resmon
+  plus bas et plus court qu'en 3.1.4.
 - ▶ Descendre d'un véhicule accidenté. ✔ pic ≤ `0.02`.
 - ▶ Fusillade près de véhicules. ✔ ≤ `0.02`.
 

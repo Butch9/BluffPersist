@@ -278,6 +278,8 @@ Arrêts : onResourceStop, restart planifié txAdmin (T-60 s), arrêt txAdmin →
   - `damageMultiplier` reste à ajuster en jeu selon les modèles.
 
   `SetVehicleDamage` peut aussi casser des éléments. On ré-applique ensuite l'usure enregistrée, mais une vitre cassée par la réapplication ne peut pas être réparée sans tout réparer. Pour éviter une dérive à chaque respawn, la déformation n'est re-mesurée qu'après de **nouveaux** dégâts.
+
+  Depuis 3.1.5, la déformation est réappliquée **après** l'acquittement et le dégel, dans une file commune (une à la fois, ≈ 1,5 s au plus chacune) : à l'arrivée dans une zone avec beaucoup de véhicules accidentés, ils sont tout de suite utilisables et se cabossent les uns après les autres. Si le véhicule change de propriétaire réseau avant son tour, sa déformation n'est pas réappliquée pour cette apparition (elle reste enregistrée et revient à la suivante).
 - **Pop-in.** Les véhicules apparaissent à `spawnRadius` (300 m) quand on approche normalement. Après une téléportation, une connexion ou la libération d'un plafond, les véhicules proches apparaissent immédiatement : c'est inévitable, mais les plus proches passent en premier.
 - **Plafonds.** Une fois `maxSpawned` atteint, un véhicule plus proche n'en remplace pas un plus éloigné déjà en jeu : il attend une place libre.
 - **Invincibilité.** Elle est appliquée localement par chaque client via la statebag `qbxp:inv`. Comportement à confirmer lors d'une migration de propriétaire réseau.
